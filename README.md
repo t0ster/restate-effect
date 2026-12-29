@@ -1,121 +1,180 @@
 # Restate × Effect
 
-Write [Restate](https://restate.dev) services with [Effect](https://effect.website). Handlers are Effects, callers share typed contracts, and declared errors arrive as their original classes.
+Write durable [Restate](https://restate.dev/) services, virtual objects, and workflows in [Effect](https://effect.website/).
+
+In the [signup workflow](example/app.ts#L189), a user registers before the welcome email goes out. If the server restarts after Restate records the registration, the workflow resumes without inserting the user again. If the name is taken, the caller can handle `NameTaken` with `Effect.catchTag` across the network.
+
+[Run the example](#run-the-example) · [Replay and retries](#writing-replay-safe-handlers) · [Changelog](CHANGELOG.md)
 
 ## Install
 
 ```sh
-npm install @t0ster/restate-effect effect @restatedev/restate-sdk @restatedev/restate-sdk-clients
+npm install @t0ster/restate-effect effect@^4.1.0 @restatedev/restate-sdk@^1.18.0 @restatedev/restate-sdk-clients@^1.18.0
 ```
 
-Requires Effect 4.1, Restate TypeScript SDK 1.18 and Restate Server 1.8+. Older servers lose typed errors when returning stored results.
+Use Restate Server **1.8 or newer**. Earlier versions lose typed errors when returning stored results. For the Node HTTP/2 host shown in the example, also install `@effect/platform-node`.
 
-To host a service on Node, also install `@effect/platform-node`.
+## A typed service
 
-`import { Restate } from "@t0ster/restate-effect"` and `import * as Restate from "@t0ster/restate-effect/Restate"` (a flat module, like `effect/Effect`) give the same API.
-
-## Usage
-
-Define a contract, then implement it. Callers only need the contract, so it can live in a shared package.
+Define the request, result, and expected error in `contract.ts`. Both sides import this file.
 
 ```ts
 import { Effect, Schema } from "effect"
 import { Restate } from "@t0ster/restate-effect"
 
-class NameTaken extends Schema.Error<NameTaken>("NameTaken")({
+export class NameTaken extends Schema.Error<NameTaken>("NameTaken")({
   _tag: Schema.tag("NameTaken"),
   name: Schema.String
 }) {}
 
-const Greeter = Restate.service("Greeter", {
-  greet: Restate.handler({ input: Schema.String, success: Schema.String, error: NameTaken })
+export const Greeter = Restate.service("Greeter", {
+  greet: Restate.handler({
+    input: Schema.String,
+    success: Schema.String,
+    error: NameTaken
+  })
 })
+```
 
-const GreeterLive = Greeter.toLayer({
+Implement the handler in `service.ts`. Restate encodes declared errors with the contract’s schema.
+
+```ts
+import { Effect } from "effect"
+import { Greeter, NameTaken } from "./contract.ts"
+
+export const GreeterLive = Greeter.toLayer({
   greet: name => name === "admin"
     ? Effect.fail(new NameTaken({ name }))
     : Effect.succeed(`Hello, ${name}`)
 })
 ```
 
-Serve `GreeterLive` with `Restate.layerHttp` on an Effect HTTP/2 server; [example/server.ts](example/server.ts) shows the wiring. Once the endpoint is registered with Restate, call it through ingress:
+Serve `GreeterLive` with `Restate.layerHttp` on an Effect HTTP/2 server. See [server.ts](example/server.ts) for the wiring. Supply handler dependencies to the implementation Layer at startup.
+
+Call the registered service from `client.ts`. The client decodes the error back into a `NameTaken` instance.
 
 ```ts
-const greeting = await Effect.runPromise(Restate.client(Greeter).greet("admin").pipe(
-  Effect.catchTag("NameTaken", e => Effect.succeed(`${e.name} is taken`)),
-  Effect.provide(Restate.layerIngress({ url: "http://127.0.0.1:8080" }))
-))
+import { Effect } from "effect"
+import { Restate } from "@t0ster/restate-effect"
+import { Greeter } from "./contract.ts"
 
-console.log(greeting) // "admin is taken"
+const greeting = await Effect.runPromise(
+  Restate.client(Greeter).greet("admin").pipe(
+    Effect.catchTag("NameTaken", e => Effect.succeed(`${e.name} is taken`)),
+    Effect.provide(Restate.layerIngress({ url: "http://127.0.0.1:8080" }))
+  )
+)
+
+console.log(greeting) // admin is taken
 ```
 
-Inside handlers, the same client makes durable calls automatically—no ingress Layer needed.
+Inside a handler, the same client makes durable calls automatically. Omit `layerIngress` there.
 
 ## Run the example
 
-The [photo-sharing example](example/app.ts) covers services, keyed objects, workflows, external I/O and concurrent calls.
+The [photo-sharing app](example/app.ts) uses simulated user registration and email delivery. You can run it without setting up a database or email account.
 
-From this repository, with [Bun](https://bun.sh) 1.3+ and [Restate Server](https://docs.restate.dev/develop/local_dev) running on its default ports:
+Start [Restate Server](https://docs.restate.dev/develop/local_dev) on its default ports. Run these commands from the repository root with [Bun](https://bun.sh/) 1.3 or newer.
 
 ```sh
-bun install
+bun install --frozen-lockfile
+bun run build
 bun example/server.ts
-# in another terminal: register the endpoint with Restate, then run the client
-curl http://127.0.0.1:9070/deployments -H 'content-type: application/json' \
+```
+
+In a second terminal, register the endpoint and run the [client](example/client.ts).
+
+```sh
+curl -fsS http://127.0.0.1:9070/deployments -H 'content-type: application/json' \
   -d '{"uri":"http://127.0.0.1:9080"}'
 bun example/client.ts
 ```
 
-The server binds to loopback. For containers or remote deployments, use a reachable hostname and configure Restate's endpoint authentication.
+The client deliberately exercises failures. Look for `Name taken: admin`, then `bug: RestateClientError: Signup/run failed`. The first is a declared error. The second shows how an unexpected defect looks to the caller. The demo continues and prints `ada's albums` at the end.
 
-## Services, objects and workflows
+The example binds to loopback. For containers or remote deployments, use an address Restate can reach and configure endpoint authentication.
 
-Define typed contracts for Restate services, virtual objects and workflows with `Restate.service`, `Restate.object` and `Restate.workflow`.
+## Choosing a contract
 
-Use `Restate.client(contract).key(id)` to call an object or workflow. Inside their handlers, `Restate.key` gives the key and `Restate.state` reads and writes state.
+| Contract | Use it for | Example |
+| --- | --- | --- |
+| `Restate.service` | Stateless handlers | Publish photos |
+| `Restate.object` | State and exclusive writes per key | Manage a user’s albums |
+| `Restate.workflow` | One run per key, with shared handlers to query progress | Track a signup |
 
-Handler dependencies become requirements of the implementation Layer, provided once at startup. Server options such as `retryPolicy`, `runRetry` and `onDefect` go on `toLayer`, for the service or per handler.
+For objects and workflows, use `Restate.client(contract).key(id)`. Inside handlers, read the key with `yield* Restate.key` and access state through `Restate.state`.
 
-## Durability and errors
+## Writing replay-safe handlers
 
-- **External I/O belongs in `Restate.run(name, effect, { success, error })`.** Restate stores the result and reuses it on replay. Don't call Restate operations inside the step.
-- **Set a default step retry with `runRetry`.** `toLayer(handlers, { runRetry: { maxAttempts: 3, initialInterval: "2 seconds" } })` applies to every `Restate.run` in the Layer's handlers; set it per handler under `handlers: { name: { runRetry } }`. A step's own `retry` overrides the fields it sets, and `retry.while` (which declared errors to retry) is per step only. When a step's retries run out on a defect, the handler fails with a defect: with `onDefect: "fail"`, the invocation fails and `Restate.onError` runs.
-- **Let a failure set its retry delay with `retry.delay`.** `retry: { while: e => e._tag === "RateLimited", delay: e => e.retryAfter }` waits the failure's own delay (such as an HTTP 429's Retry-After) before the next attempt; `undefined` falls back to the backoff (`initialInterval`, `exponentiationFactor`, `maxInterval`). Like `while`, it is per step only. `maxAttempts` and `maxDuration` still bound the retries, and exhausted retries still return the last declared failure. Restate adds no jitter to the delay, so add it in `delay`; it runs inside the failed attempt and only tells Restate when to retry, so randomness there is replay-safe. `maxDuration` is checked when an attempt fails, so a long delay can start the next attempt after it. Bound delayed retries with `maxAttempts` or `maxDuration`: without them, a delay of 0 retries at once, forever. If `delay` (or `while`) throws, the step retries as a defect and ends as one, not as the declared failure. Delayed retries are logged as warnings.
-- **External writes still need idempotency keys.** A crash before a step's result is stored can cause it to run again.
-- Use `Restate.now` and `Restate.sleep` for replay-safe time. Ordinary clocks, randomness and I/O outside `run` are not replay-safe.
-- Use `Restate.all`, `Restate.raceAll` and `Restate.fork` for durable concurrency. Ordinary Effect concurrency over durable operations (`Effect.all` with concurrency, `Effect.forkChild`) fails at runtime with a defect.
-- **For a durable timeout, race against `Restate.sleep`:** `Restate.raceAll([operation, Restate.map(() => null)(Restate.sleep("30 seconds"))])`. `Effect.timeout`, `Effect.race` and other Effect interruption of a pending durable operation run on wall-clock time, so they are not replay-safe: the interrupted Effect ends and its finalizers run, and commands that are not awaited still work (one-way sends through `Restate.fork`, state writes, `Restate.resolveAwakeable`, `Restate.cancel`), but awaiting any other durable operation fails with a defect until the interrupted one settles.
-- Declared handler errors are final, typed failures; Restate does not retry them. By default, defects are retried, then the invocation pauses for an operator to fix and resume. Set `onDefect: "fail"` to fail immediately instead.
-- Ordinary Effect finalizers run whenever an attempt ends, including retries and suspensions. For durable cleanup, use `Restate.ensuring`, `Restate.addFinalizer` or `Restate.onError` (see below).
-- `client.method(input, { discard: true })` starts a handler one way. Inside a handler it is a durable operation: `yield*` it for the invocation ID, or issue it with `Restate.fork` without awaiting anything. `Restate.cancel(invocationId)` cancels an invocation.
+Restate replays the handler after a suspension or retry. It reuses journaled results, so the handler must issue durable operations in the same order on replay.
 
-The [example](example/app.ts) shows these patterns, including step retries, delayed calls and waiting for workflow results. Signals and workflow durable promises are not wrapped; `yield* Restate.Invocation` gives the raw SDK context as `ctx`.
+| Task | Use |
+| --- | --- |
+| External I/O or randomness | `Restate.run(name, effect, { success, error })` |
+| Read the clock or wait | `Restate.now` and `Restate.sleep` |
+| Run durable operations concurrently | `Restate.all`, `Restate.raceAll`, `Restate.fork` and `Restate.join` |
+| Send without waiting for a result | `yield* client.method(input, { discard: true })` returns an invocation ID for `Restate.cancel` |
+| Wait for another handler | `Restate.awakeable(schema)` returns an `id` and a `promise`. Complete it with `Restate.resolveAwakeable(id, schema, value)`. |
 
-## Durable cleanup
+**Use idempotency keys for external writes.** A crash between the write and the journal entry can repeat the write. Keep Restate operations outside `Restate.run` steps.
 
-An attempt ends more often than the invocation does: a suspension, a retry after a defect or a pause end only the attempt, and the next attempt replays the handler from its journal. Effect's own finalizers (`Effect.ensuring`, `onExit`, `acquireRelease`) run at the end of every attempt, so durable steps or calls in them are journaled by some attempts but not others; a retry that takes another path then fails with a journal mismatch (570). Three combinators run cleanup only when it is final:
+<details>
+<summary>Retries, declared errors, and defects</summary>
+
+A declared handler error ends the invocation. Within a step, `retry.while` selects which declared failures to retry. For example, allow up to three attempts for a rate-limited request.
 
 ```ts
-// Like Effect.ensuring: release when the work succeeds, fails for good, or is interrupted or cancelled.
-const booked = reserve(seat).pipe(
-  Restate.ensuring(Restate.fork(Seats.client.key(seat).unlock(undefined, { discard: true })))
-)
-
-// When the invocation ends for good, with its Exit.
-yield* Restate.addFinalizer(exit => notifyDone(exit))
-
-// Only when the invocation fails for good or is cancelled, with its Cause.
-const order = placeOrder.pipe(Restate.onError(cause => refund(cause)))
+// request is an Effect<string, RateLimited>
+yield* Restate.run("request", request, {
+  success: Schema.String,
+  error: RateLimited,
+  retry: { maxAttempts: 3, while: () => true, delay: error => error.retryAfter }
+})
 ```
 
-- **`Restate.ensuring(self, cleanup, options?)`** runs `cleanup` when `self` succeeds, fails for good (a declared failure, or a defect with `onDefect: "fail"`), or is interrupted (`Effect.timeout`) or cancelled. After a defect that may only end the attempt (the default `onDefect: "pause"`), the cleanup waits for the end of the invocation, so it runs if the defect is caught around it, and not at all if only the attempt ends: the retry runs `self` again and the cleanup after it. With `{ key }`, a later `ensuring` with the same key runs such a waiting cleanup before its own `self`, as a lock released before it is taken again.
-- **`Restate.addFinalizer(exit => cleanup)`** runs when the invocation ends for good: success, final failure, cancellation. Never when only the attempt ends; each attempt registers it again as it replays. Like `Workflow.addFinalizer` in Effect's workflow module.
-- **`Restate.onError(cleanup)`** runs only on a final failure or cancellation of the Effect it wraps.
-- Cleanup runs uninterruptibly and can make durable calls and steps. A defect in it fails the handler as a defect. Cleanups that wait for the end of the invocation run after the handler's own scope has closed, with the services of where they were registered: do not use the handler's scoped resources in them.
-- After `Effect.timeout` interrupted a durable operation, that operation stays pending, so cleanup cannot await another until it settles: issue one-way sends with `Restate.fork(client.method(input, { discard: true }))`.
-- A killed invocation runs no cleanup at all.
+- Set service defaults with `toLayer(handlers, { runRetry: { maxAttempts: 3, initialInterval: "2 seconds" } })`. Use `handlers: { name: { runRetry } }` for one handler. A step overrides only the fields it sets. `while` and `delay` are step-only options.
+- Returning `undefined` from `delay` uses the configured backoff (`initialInterval`, `exponentiationFactor`, `maxInterval`). Custom delays have no automatic jitter. You can add randomness inside `delay` because it runs within the failed attempt. Delayed retries log warnings.
+- Bound retries with `maxAttempts` or `maxDuration`. An unbounded zero delay can retry forever. Restate checks duration when an attempt fails, so a delayed attempt can start after the limit.
+- Exhausting retries returns the last declared failure. A thrown exception in `while` or `delay` is a defect. Exhausting retries on a defect fails the handler with a defect.
+- Configure invocation retries with `retryPolicy` on `toLayer`. By default Restate retries defects and then pauses the invocation for an operator. With `onDefect: "fail"`, the invocation fails immediately and `Restate.onError` runs.
 
-Awakeables: `Restate.awakeable(schema)` returns an `id` and a `promise` that suspends until another handler calls `Restate.resolveAwakeable(id, schema, value)`. Rejecting an awakeable is not wrapped yet.
+See [retry examples](test/retries.ts).
+
+</details>
+
+<details>
+<summary>Concurrency, timeouts, and interruption</summary>
+
+Use `Restate.raceAll([operation, Restate.map(() => null)(Restate.sleep("30 seconds"))])` for a durable timeout.
+
+Concurrent `Effect.all` and `Effect.forkChild` over durable operations fail at runtime. `Effect.timeout` and `Effect.race` use wall-clock time and can interrupt a pending operation during replay.
+
+After interruption, Effect finalizers run, but the durable operation can still be pending. Awaiting another durable operation before it settles causes a defect. You can still issue state writes, `Restate.resolveAwakeable`, `Restate.cancel`, and one-way sends via `Restate.fork(client.method(input, { discard: true }))`.
+
+</details>
+
+<details>
+<summary>Cleanup across retries and cancellation</summary>
+
+Effect finalizers such as `Effect.ensuring`, `onExit`, and `acquireRelease` run at the end of each attempt, including suspensions. Durable calls in those finalizers can cause a journal mismatch (570) when replay takes a different path.
+
+| API | When cleanup runs |
+| --- | --- |
+| `Restate.ensuring(self, cleanup)` | When the wrapped work succeeds, fails for good, is interrupted, or is cancelled |
+| `Restate.onError(cause => cleanup)` | On final failure or cancellation of the wrapped work |
+| `Restate.addFinalizer(exit => cleanup)` | When the invocation ends for good, with its final `Exit` |
+
+With the default `onDefect: "pause"`, `ensuring` defers cleanup after a defect. If the attempt ends, the next attempt replays the work and registers cleanup again. If the handler catches the defect, cleanup runs at invocation end. Pass `{ key }` as the third argument to run a deferred cleanup before the next `ensuring` with the same key starts its work.
+
+Cleanup runs uninterruptibly and may use durable operations. If cleanup dies, the handler fails with a defect. Deferred cleanup retains the services from registration, but the handler’s scope has closed. Avoid resources owned by that scope. A killed invocation runs no cleanup.
+
+See [cleanup examples](test/cleanup.ts).
+
+</details>
+
+## SDK access
+
+`import * as Restate from "@t0ster/restate-effect/Restate"` exposes the same API as the named import. For unwrapped SDK features such as signals, workflow durable promises, and rejecting awakeables, use `const { ctx } = yield* Restate.Invocation` inside a handler.
 
 ## Development
 
@@ -127,8 +186,6 @@ bun run build
 bun run test:e2e
 ```
 
-End-to-end tests require Node 24+ and Docker with host networking. They run the example against Restate on both Node and Bun.
+End-to-end tests require Node 24+ and Docker with host networking. They exercise both Node and Bun.
 
-## License
-
-MIT
+[Changelog](CHANGELOG.md) · [MIT license](LICENSE)
